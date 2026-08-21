@@ -26,6 +26,16 @@ fn resolve_bd() -> String {
     "bd".to_string()
 }
 
+/// A cwd with no `.beads`, so `bd --global` operates purely on the global
+/// shared-server database and can never resolve — or migrate — a project's
+/// embedded Dolt store. Prefer $HOME; fall back to the filesystem root.
+fn neutral_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
+}
+
 /// Run a bd subcommand, returning stdout. Errors carry bd's stderr.
 pub fn run(scope: Scope, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new(resolve_bd());
@@ -35,8 +45,14 @@ pub fn run(scope: Scope, args: &[&str]) -> Result<String> {
     }
     if scope == Scope::Global {
         cmd.arg("--global");
-        // bd's --global needs shared-server mode; opt in (harmless if unavailable).
+        // bd's --global needs shared-server mode; opt in.
         cmd.env("BEADS_DOLT_SHARED_SERVER", "1");
+        // CRITICAL: run global calls from a neutral cwd. herdr launches the pane
+        // inside the repo, and `--global` + BEADS_DOLT_SHARED_SERVER=1 with the
+        // repo as cwd makes bd migrate the project's *embedded* Dolt store into
+        // shared-server mode, stranding the local database. Detaching the cwd
+        // keeps global operations off the repo entirely.
+        cmd.current_dir(neutral_dir());
     }
     cmd.args(args);
     let out = cmd
@@ -47,6 +63,14 @@ pub fn run(scope: Scope, args: &[&str]) -> Result<String> {
         bail!("bd {}: {}", args.join(" "), err.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether a global shared-server bd database is reachable. Read-only: runs
+/// `bd --global status` from the neutral cwd (see `run`), so probing never
+/// mutates repo or global state. Used to gate the scope toggle so we honor the
+/// README contract — no global DB ⇒ stay on repo, touch nothing.
+pub fn global_available() -> bool {
+    run(Scope::Global, &["status"]).is_ok()
 }
 
 pub fn parse_list(s: &str) -> Result<Vec<Bead>> {
@@ -227,6 +251,16 @@ mod tests {
     fn empty_and_whitespace_parse_to_empty() {
         assert!(parse_list("").unwrap().is_empty());
         assert!(parse_list("   \n  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn neutral_dir_is_an_existing_directory() {
+        // Global calls run from here; it must exist so cwd detachment can't fail,
+        // and it must not be the repo (asserted implicitly by not being cwd).
+        let d = neutral_dir();
+        assert!(d.is_dir(), "neutral dir {d:?} should exist");
+        let cwd = std::env::current_dir().unwrap();
+        assert_ne!(d, cwd, "neutral dir must not be the repo working dir");
     }
 
     #[test]
