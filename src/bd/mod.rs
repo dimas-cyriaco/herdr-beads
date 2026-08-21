@@ -36,8 +36,10 @@ fn neutral_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
-/// Run a bd subcommand, returning stdout. Errors carry bd's stderr.
-pub fn run(scope: Scope, args: &[&str]) -> Result<String> {
+/// Build the `bd` command for a scope without running it. Kept separate from
+/// `run` so the safety-critical wiring — global calls carry `--global` *and* a
+/// neutral cwd — is unit-testable via `Command::get_current_dir`/`get_args`.
+fn build_cmd(scope: Scope, args: &[&str]) -> Command {
     let mut cmd = Command::new(resolve_bd());
     // Ensure Homebrew is on PATH even under herdr's minimal launch environment.
     if let Ok(path) = std::env::var("PATH") {
@@ -55,6 +57,12 @@ pub fn run(scope: Scope, args: &[&str]) -> Result<String> {
         cmd.current_dir(neutral_dir());
     }
     cmd.args(args);
+    cmd
+}
+
+/// Run a bd subcommand, returning stdout. Errors carry bd's stderr.
+pub fn run(scope: Scope, args: &[&str]) -> Result<String> {
+    let mut cmd = build_cmd(scope, args);
     let out = cmd
         .output()
         .with_context(|| format!("failed to spawn bd {}", args.join(" ")))?;
@@ -253,14 +261,62 @@ mod tests {
         assert!(parse_list("   \n  ").unwrap().is_empty());
     }
 
+    // ------------------------------------------------------------ scope wiring
+    //
+    // Regression guard for the repo-DB corruption bug: switching to global scope
+    // ran `bd --global` (with BEADS_DOLT_SHARED_SERVER=1) in the *repo's* cwd,
+    // which migrated the project's embedded Dolt store into shared-server mode
+    // and stranded the local database. The fix detaches global calls to a
+    // neutral cwd. These assert that wiring on the built Command directly, so no
+    // live `bd`/Dolt server is needed.
+
+    #[test]
+    fn global_calls_run_from_a_neutral_dir_not_the_repo() {
+        let cmd = build_cmd(Scope::Global, &["list"]);
+        let cwd = cmd
+            .get_current_dir()
+            .expect("global commands must set a cwd (the bug: they inherited the repo's)");
+        assert_eq!(
+            cwd,
+            neutral_dir(),
+            "global cwd must be the neutral dir so bd --global can't touch the repo's .beads"
+        );
+        assert_ne!(
+            cwd,
+            std::env::current_dir().unwrap(),
+            "global cwd must not be the repo working dir"
+        );
+    }
+
+    #[test]
+    fn global_calls_pass_the_global_flag() {
+        let cmd = build_cmd(Scope::Global, &["list"]);
+        let has_global = cmd
+            .get_args()
+            .any(|a| a == std::ffi::OsStr::new("--global"));
+        assert!(has_global, "global scope must pass --global");
+    }
+
+    #[test]
+    fn repo_calls_do_not_override_cwd() {
+        // Repo scope must inherit the pane's cwd (the repo) — only global detaches.
+        let cmd = build_cmd(Scope::Repo, &["list"]);
+        assert!(
+            cmd.get_current_dir().is_none(),
+            "repo calls should inherit cwd, not be redirected"
+        );
+        assert!(
+            !cmd.get_args()
+                .any(|a| a == std::ffi::OsStr::new("--global")),
+            "repo scope must not pass --global"
+        );
+    }
+
     #[test]
     fn neutral_dir_is_an_existing_directory() {
-        // Global calls run from here; it must exist so cwd detachment can't fail,
-        // and it must not be the repo (asserted implicitly by not being cwd).
+        // Global calls run from here; it must exist so cwd detachment can't fail.
         let d = neutral_dir();
         assert!(d.is_dir(), "neutral dir {d:?} should exist");
-        let cwd = std::env::current_dir().unwrap();
-        assert_ne!(d, cwd, "neutral dir must not be the repo working dir");
     }
 
     #[test]
